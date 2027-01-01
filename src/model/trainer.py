@@ -1,267 +1,135 @@
 """
-FraudMap Model Trainer
+FraudMap model trainer.
 
-Handles GNN model training with:
-- Weighted BCE loss for class imbalance
-- Temporal cross-validation
-- Early stopping
-- Checkpoint saving
-- Training metrics logging
+Trains any model that maps (x, edge_index) to a probability per node. Each batch is a
+PyG ``Data`` object with ``y`` (0/1) and ``labeled_mask``. Nodes outside the mask pass
+messages but never count in the loss or the metrics.
 """
 
-import time
+import copy
+import random
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.optim import Adam
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch_geometric.data import Data
-from torch_geometric.loader import NeighborLoader
-from sklearn.metrics import f1_score, roc_auc_score, precision_score, recall_score
 
-from src.model.fraudmap import FraudMapGNN
-from src.core.config import settings
+from src.core.constants import EARLY_STOPPING_PATIENCE, LEARNING_RATE, MAX_EPOCHS, WEIGHT_DECAY
 from src.core.logger import get_logger
-from src.core.constants import (
-    LEARNING_RATE,
-    WEIGHT_DECAY,
-    MAX_EPOCHS,
-    EARLY_STOPPING_PATIENCE,
-    BATCH_SIZE,
-    GRAPHSAGE_SAMPLE_SIZES,
-)
+from src.model.metrics import classification_metrics
 
 logger = get_logger(__name__)
 
 
 class FraudMapTrainer:
-    """Trainer for the FraudMap hybrid GNN model.
-
-    Implements the training loop with:
-    - NeighborLoader for mini-batch training with neighbor sampling
-    - Weighted Binary Cross-Entropy for class imbalance
-    - Early stopping on validation F1 score
-    - Model checkpoint saving
+    """Training loop with class-weighted BCE and early stopping on validation PR-AUC.
 
     Args:
-        model: FraudMapGNN model instance.
-        device: Training device (cuda/cpu).
+        model: Model that returns probabilities of shape [num_nodes, 1].
+        device: Training device; picks CUDA when available.
         lr: Learning rate.
         weight_decay: L2 regularization.
-        pos_weight: Weight for positive (fraud) class in BCE loss.
+        pos_weight: Weight of the illicit class in the loss.
     """
 
     def __init__(
         self,
-        model: Optional[FraudMapGNN] = None,
-        device: Optional[str] = None,
+        model: nn.Module,
+        device: str | None = None,
         lr: float = LEARNING_RATE,
         weight_decay: float = WEIGHT_DECAY,
         pos_weight: float = 10.0,
     ):
-        self.device = device or (
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
-        self.model = (model or FraudMapGNN()).to(self.device)
-        self.optimizer = Adam(
-            self.model.parameters(), lr=lr, weight_decay=weight_decay
-        )
-        self.scheduler = ReduceLROnPlateau(
-            self.optimizer, mode="max", factor=0.5, patience=10
-        )
-        self.criterion = nn.BCELoss(
-            weight=None  # We use pos_weight manually for flexibility
-        )
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = model.to(self.device)
+        self.optimizer = Adam(self.model.parameters(), lr=lr, weight_decay=weight_decay)
+        self.scheduler = ReduceLROnPlateau(self.optimizer, mode="max", factor=0.5, patience=10)
         self.pos_weight = pos_weight
-
-        # Training state
-        self.best_f1 = 0.0
-        self.patience_counter = 0
-
-        logger.info(
-            "trainer_initialized",
-            device=self.device,
-            model_params=sum(p.numel() for p in self.model.parameters()),
-            lr=lr,
-            pos_weight=pos_weight,
-        )
+        self.best_epoch = 0
+        self.best_score = -1.0
 
     def train(
         self,
-        data: Data,
-        train_mask: torch.Tensor,
-        val_mask: torch.Tensor,
+        train_batches: Sequence[Data],
+        val_batches: Sequence[Data],
         max_epochs: int = MAX_EPOCHS,
         patience: int = EARLY_STOPPING_PATIENCE,
-        checkpoint_dir: Optional[Path] = None,
-    ) -> dict:
-        """Train the model.
-
-        Args:
-            data: PyG Data object with x, edge_index, y.
-            train_mask: Boolean mask for training nodes.
-            val_mask: Boolean mask for validation nodes.
-            max_epochs: Maximum training epochs.
-            patience: Early stopping patience.
-            checkpoint_dir: Directory to save model checkpoints.
-
-        Returns:
-            Dictionary with training history.
-        """
-        checkpoint_dir = checkpoint_dir or settings.model_checkpoint_dir
-        checkpoint_dir = Path(checkpoint_dir)
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-
-        data = data.to(self.device)
-        history = {"train_loss": [], "val_f1": [], "val_roc_auc": []}
-
-        # Create NeighborLoader for mini-batch training
-        train_loader = NeighborLoader(
-            data,
-            num_neighbors=GRAPHSAGE_SAMPLE_SIZES,
-            batch_size=BATCH_SIZE,
-            input_nodes=train_mask,
-            shuffle=True,
-        )
-
-        logger.info(
-            "training_started",
-            num_train=train_mask.sum().item(),
-            num_val=val_mask.sum().item(),
-            max_epochs=max_epochs,
-        )
+        checkpoint_path: Path | None = None,
+    ) -> dict[str, list[float]]:
+        """Train, then restore the weights of the best validation epoch."""
+        train_batches = [b.to(self.device) for b in train_batches]
+        val_batches = [b.to(self.device) for b in val_batches]
+        history: dict[str, list[float]] = {"train_loss": [], "val_pr_auc": []}
+        best_state = copy.deepcopy(self.model.state_dict())
 
         for epoch in range(1, max_epochs + 1):
-            t_start = time.time()
+            loss = self._train_epoch(train_batches)
+            metrics = classification_metrics(*self.predict(val_batches))
+            history["train_loss"].append(loss)
+            history["val_pr_auc"].append(metrics["pr_auc"])
+            self.scheduler.step(metrics["pr_auc"])
+            logger.debug("epoch", epoch=epoch, train_loss=round(loss, 4), **metrics)
 
-            # --- Training ---
-            train_loss = self._train_epoch(train_loader)
-            history["train_loss"].append(train_loss)
+            if metrics["pr_auc"] > self.best_score:
+                self.best_score, self.best_epoch = metrics["pr_auc"], epoch
+                best_state = copy.deepcopy(self.model.state_dict())
+            elif epoch - self.best_epoch >= patience:
+                break
 
-            # --- Validation ---
-            val_metrics = self._evaluate(data, val_mask)
-            history["val_f1"].append(val_metrics["f1"])
-            history["val_roc_auc"].append(val_metrics["roc_auc"])
-
-            self.scheduler.step(val_metrics["f1"])
-
-            elapsed = time.time() - t_start
-            logger.info(
-                "epoch_complete",
-                epoch=epoch,
-                train_loss=f"{train_loss:.4f}",
-                val_f1=f"{val_metrics['f1']:.4f}",
-                val_roc_auc=f"{val_metrics['roc_auc']:.4f}",
-                val_precision=f"{val_metrics['precision']:.4f}",
-                val_recall=f"{val_metrics['recall']:.4f}",
-                lr=f"{self.optimizer.param_groups[0]['lr']:.6f}",
-                elapsed=f"{elapsed:.1f}s",
-            )
-
-            # --- Early stopping ---
-            if val_metrics["f1"] > self.best_f1:
-                self.best_f1 = val_metrics["f1"]
-                self.patience_counter = 0
-                self._save_checkpoint(
-                    checkpoint_dir / "best_model.pt",
-                    epoch,
-                    val_metrics,
-                )
-            else:
-                self.patience_counter += 1
-                if self.patience_counter >= patience:
-                    logger.info(
-                        "early_stopping",
-                        epoch=epoch,
-                        best_f1=f"{self.best_f1:.4f}",
-                    )
-                    break
-
-        logger.info("training_complete", best_f1=f"{self.best_f1:.4f}")
+        self.model.load_state_dict(best_state)
+        logger.info("training_complete", best_epoch=self.best_epoch, val_pr_auc=self.best_score)
+        if checkpoint_path is not None:
+            self.save_checkpoint(checkpoint_path)
         return history
 
-    def _train_epoch(self, train_loader: NeighborLoader) -> float:
-        """Run one training epoch."""
+    def _train_epoch(self, batches: list[Data]) -> float:
         self.model.train()
-        total_loss = 0
-        num_batches = 0
-
-        for batch in train_loader:
-            batch = batch.to(self.device)
+        total = 0.0
+        for batch in random.sample(batches, len(batches)):
             self.optimizer.zero_grad()
-
-            out = self.model(batch.x, batch.edge_index)
-            y = batch.y[: batch.batch_size].float().unsqueeze(1)
-            pred = out[: batch.batch_size]
-
-            # Weighted loss for class imbalance
-            weight = torch.where(y == 1, self.pos_weight, 1.0)
-            loss = nn.functional.binary_cross_entropy(pred, y, weight=weight)
-
+            probability = self.model(batch.x, batch.edge_index).squeeze(1)[batch.labeled_mask]
+            target = batch.y[batch.labeled_mask].float()
+            weight = torch.where(target == 1, self.pos_weight, 1.0)
+            loss = F.binary_cross_entropy(probability, target, weight=weight)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+            nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
             self.optimizer.step()
-
-            total_loss += loss.item()
-            num_batches += 1
-
-        return total_loss / max(num_batches, 1)
+            total += loss.item()
+        return total / len(batches)
 
     @torch.no_grad()
-    def _evaluate(self, data: Data, mask: torch.Tensor) -> dict:
-        """Evaluate model on masked nodes."""
+    def predict(self, batches: Sequence[Data]) -> tuple[np.ndarray, np.ndarray]:
+        """Return labels and scores of the labeled nodes, in batch order."""
         self.model.eval()
+        labels, scores = [], []
+        for batch in batches:
+            batch = batch.to(self.device)
+            mask = batch.labeled_mask
+            labels.append(batch.y[mask])
+            scores.append(self.model(batch.x, batch.edge_index).squeeze(1)[mask])
+        return torch.cat(labels).cpu().numpy(), torch.cat(scores).cpu().numpy()
 
-        out = self.model(data.x, data.edge_index)
-        pred_probs = out[mask].cpu().numpy().flatten()
-        pred_labels = (pred_probs >= 0.5).astype(int)
-        true_labels = data.y[mask].cpu().numpy()
-
-        metrics = {
-            "precision": precision_score(true_labels, pred_labels, zero_division=0),
-            "recall": recall_score(true_labels, pred_labels, zero_division=0),
-            "f1": f1_score(true_labels, pred_labels, zero_division=0),
-            "roc_auc": roc_auc_score(true_labels, pred_probs)
-            if len(set(true_labels)) > 1
-            else 0.0,
-        }
-        return metrics
-
-    def _save_checkpoint(
-        self, path: Path, epoch: int, metrics: dict
-    ) -> None:
-        """Save model checkpoint."""
+    def save_checkpoint(self, path: Path) -> None:
+        """Save the model weights and the validation score."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
-                "epoch": epoch,
                 "model_state_dict": self.model.state_dict(),
-                "optimizer_state_dict": self.optimizer.state_dict(),
-                "metrics": metrics,
-                "best_f1": self.best_f1,
+                "best_epoch": self.best_epoch,
+                "val_pr_auc": self.best_score,
             },
             path,
         )
-        logger.info("checkpoint_saved", path=str(path), epoch=epoch)
 
-    def load_checkpoint(self, path: Path) -> dict:
-        """Load model from checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+    def load_checkpoint(self, path: Path) -> None:
+        """Load weights saved by :meth:`save_checkpoint`."""
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        self.best_f1 = checkpoint.get("best_f1", 0.0)
-        logger.info(
-            "checkpoint_loaded",
-            path=str(path),
-            epoch=checkpoint["epoch"],
-            best_f1=f"{self.best_f1:.4f}",
-        )
-        return checkpoint["metrics"]
-
-
-if __name__ == "__main__":
-    from src.core.logger import setup_logging
-
-    setup_logging(log_level="INFO")
-    logger.info("FraudMap Trainer - use 'make train' or run data pipeline first")
+        self.best_epoch = checkpoint["best_epoch"]
+        self.best_score = checkpoint["val_pr_auc"]

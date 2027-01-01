@@ -20,11 +20,10 @@ dependencies = [
     "pydantic>=2.6.0",
     "pydantic-settings>=2.1.0",
     "structlog>=24.1.0",
-    "pyyaml>=6.0.0",
+    "xgboost>=2.0.0",
 ]
 
 [project.optional-dependencies]
-data = ["kaggle>=1.6.0"]
 dev = ["pytest>=8.0.0", "ruff>=0.3.0"]
 
 [tool.ruff]
@@ -33,6 +32,7 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP"]
+ignore = ["N812"]  # torch.nn.functional as F is the usual name
 
 [build-system]
 requires = ["setuptools>=69.0"]
@@ -41,3 +41,7 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

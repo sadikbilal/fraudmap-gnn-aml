@@ -5,6 +5,7 @@ Uses structlog for structured, JSON-compatible logging throughout the applicatio
 """
 
 import sys
+
 import structlog
 
 

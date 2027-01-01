@@ -22,23 +22,6 @@ TIME_WINDOWS = {
 }
 
 # =============================================================================
-# Model Architecture (from project report)
-# =============================================================================
-
-# GraphSAGE neighbor sampling sizes per layer
-GRAPHSAGE_SAMPLE_SIZES = [25, 10, 5]  # 3 layers
-
-# GAT attention heads
-GAT_NUM_HEADS = 8
-
-# Hidden dimensions
-HIDDEN_DIM = 256
-CLASSIFIER_DIMS = [256, 128]  # Two FC layers
-
-# Dropout rate
-DROPOUT_RATE = 0.3
-
-# =============================================================================
 # Training
 # =============================================================================
 
@@ -46,7 +29,6 @@ LEARNING_RATE = 0.001
 WEIGHT_DECAY = 1e-4
 MAX_EPOCHS = 200
 EARLY_STOPPING_PATIENCE = 20
-BATCH_SIZE = 512
 
 # =============================================================================
 # AML Scenario Types
