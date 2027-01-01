@@ -10,7 +10,7 @@ authors = [
 ]
 
 dependencies = [
-    "torch>=2.2.0",
+    "torch>=2.2.0,<2.15",  # newer versions drop torch.jit.script, which PyG 2.8 needs
     "torch-geometric>=2.5.0",
     "scikit-learn>=1.4.0",
     "numpy>=1.26.0",
