@@ -5,12 +5,11 @@ Centralized configuration using Pydantic Settings.
 All environment variables are loaded from .env file.
 """
 
-from pathlib import Path
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic_settings import BaseSettings
 from pydantic import Field
-
+from pydantic_settings import BaseSettings
 
 # Project root directory
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -42,7 +41,7 @@ class Settings(BaseSettings):
     model_config = {"env_file": str(ROOT_DIR / ".env"), "env_file_encoding": "utf-8"}
 
 
-@lru_cache()
+@lru_cache
 def get_settings() -> Settings:
     """Get cached settings instance."""
     return Settings()

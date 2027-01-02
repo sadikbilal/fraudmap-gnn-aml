@@ -1,289 +1,171 @@
 """
-FraudMap Graph Builder
+FraudMap graph builder.
 
-Converts transaction records into PyTorch Geometric graph format.
-Creates node features (24-dim account vectors) and edge features (4-dim).
+Converts transaction records into a PyTorch Geometric graph: accounts are nodes,
+transfers are directed edges. Nodes get 24 features, edges get 4.
 """
 
 import numpy as np
 import pandas as pd
 import torch
 from torch_geometric.data import Data
-from typing import Optional
 
+from src.core.constants import EDGE_FEATURE_DIM, NODE_FEATURE_DIM, TIME_WINDOWS
 from src.core.logger import get_logger
-from src.core.constants import NODE_FEATURE_DIM, EDGE_FEATURE_DIM
 
 logger = get_logger(__name__)
 
 
 class TransactionGraphBuilder:
-    """Builds PyG graph data from transaction DataFrames.
-
-    The financial transaction network is modeled as a directed graph G = (V, E):
-    - V (nodes) = accounts
-    - E (edges) = directed transfers between accounts
-
-    Each node has a 24-dimensional feature vector.
-    Each edge has a 4-dimensional feature vector.
-    """
+    """Builds PyG graph data from transaction DataFrames."""
 
     def __init__(self):
         self._account_to_idx: dict[str, int] = {}
 
     def build_from_dataframe(
-        self,
-        transactions_df: pd.DataFrame,
-        labels_df: Optional[pd.DataFrame] = None,
+        self, transactions_df: pd.DataFrame, labels_df: pd.DataFrame | None = None
     ) -> Data:
         """Build a PyG Data object from transactions.
 
         Args:
             transactions_df: DataFrame with columns:
-                - source_account: str
-                - target_account: str
+                - source_account, target_account
                 - amount: float
-                - timestamp: datetime/int
-                - transaction_type: str (optional)
-                - channel: str (optional)
-            labels_df: Optional DataFrame with columns:
-                - account: str
-                - label: int (0=legit, 1=fraud)
+                - timestamp: datetime, or a number of Unix seconds
+                - channel, location_code: optional
+            labels_df: Optional DataFrame with columns account and label (0=legit, 1=fraud).
 
         Returns:
-            PyG Data object with x, edge_index, edge_attr, and optionally y.
+            Data with x, edge_index, edge_attr, and y when labels are given.
         """
-        logger.info(
-            "building_graph",
-            num_transactions=len(transactions_df),
+        df = transactions_df.reset_index(drop=True)
+        accounts = pd.Index(
+            sorted(set(df["source_account"]) | set(df["target_account"])), name="account"
         )
+        self._account_to_idx = {account: i for i, account in enumerate(accounts)}
+        source = accounts.get_indexer(df["source_account"])
+        target = accounts.get_indexer(df["target_account"])
+        timestamps = self._parse_timestamps(df["timestamp"])
 
-        # Build node mapping
-        accounts = set(transactions_df["source_account"]) | set(
-            transactions_df["target_account"]
-        )
-        self._account_to_idx = {acc: idx for idx, acc in enumerate(sorted(accounts))}
-        num_nodes = len(self._account_to_idx)
-
-        # Build edge index (source → target directed edges)
-        source_indices = transactions_df["source_account"].map(self._account_to_idx).values
-        target_indices = transactions_df["target_account"].map(self._account_to_idx).values
-        edge_index = torch.tensor(
-            np.stack([source_indices, target_indices]), dtype=torch.long
-        )
-
-        # Build edge features (4-dim: amount, time_delta, frequency, direction)
-        edge_attr = self._compute_edge_features(transactions_df)
-
-        # Build node features (24-dim account vectors)
-        node_features = self._compute_node_features(transactions_df, num_nodes)
-
-        # Build labels if provided
         y = None
         if labels_df is not None:
-            y = torch.zeros(num_nodes, dtype=torch.long)
-            for _, row in labels_df.iterrows():
-                if row["account"] in self._account_to_idx:
-                    idx = self._account_to_idx[row["account"]]
-                    y[idx] = int(row["label"])
+            labels = labels_df.set_index("account")["label"].reindex(accounts).fillna(0)
+            y = torch.from_numpy(labels.to_numpy(np.int64, copy=True))
 
         data = Data(
-            x=node_features,
-            edge_index=edge_index,
-            edge_attr=edge_attr,
+            x=self._node_features(df, source, target, timestamps, len(accounts)),
+            edge_index=torch.from_numpy(np.stack([source, target]).astype(np.int64)),
+            edge_attr=self._edge_features(df, source, target, timestamps),
             y=y,
-            num_nodes=num_nodes,
+            num_nodes=len(accounts),
         )
-
-        logger.info(
-            "graph_built",
-            num_nodes=num_nodes,
-            num_edges=edge_index.shape[1],
-            node_feature_dim=node_features.shape[1],
-            edge_feature_dim=edge_attr.shape[1],
-            has_labels=y is not None,
-        )
-
+        logger.info("graph_built", num_nodes=data.num_nodes, num_edges=data.num_edges)
         return data
 
-    def _compute_node_features(
-        self, transactions_df: pd.DataFrame, num_nodes: int
+    @staticmethod
+    def _parse_timestamps(column: pd.Series) -> pd.Series:
+        if pd.api.types.is_numeric_dtype(column):
+            return pd.to_datetime(column, unit="s")
+        return pd.to_datetime(column)
+
+    def _node_features(
+        self,
+        df: pd.DataFrame,
+        source: np.ndarray,
+        target: np.ndarray,
+        timestamps: pd.Series,
+        num_nodes: int,
     ) -> torch.Tensor:
-        """Compute 24-dimensional feature vector per account.
+        """Compute 24 features per account, standardized over all accounts.
 
-        Features (per account):
-        [0-2]   Transaction count: 24h, 7d, 30d
-        [3-5]   Total amount: 24h, 7d, 30d
-        [6-8]   Mean amount: 24h, 7d, 30d
-        [9-11]  Std amount: 24h, 7d, 30d
-        [12]    After-midnight ratio (00:00-06:00 transactions / total)
-        [13]    Weekend ratio
-        [14]    Account age (days since first transaction)
-        [15]    Average balance proxy (mean outflow - mean inflow)
-        [16-18] Unique counterparties: 24h, 7d, 30d
-        [19]    Channel diversity (number of unique channels)
-        [20]    Geographic spread (number of unique locations)
-        [21]    Max single transaction ratio (max amount / total amount)
-        [22]    In-degree (number of incoming transfers)
-        [23]    Out-degree (number of outgoing transfers)
+        [0-2]   Transaction count in the last 24h, 7d, 30d
+        [3-5]   Total amount, same windows
+        [6-8]   Mean amount, same windows
+        [9-11]  Std of amount, same windows
+        [12]    Share of transactions between 00:00 and 06:00
+        [13]    Share of transactions on weekends
+        [14]    Account age in days since the first transaction
+        [15]    Net flow (total received - total sent)
+        [16-18] Unique counterparties in the last 24h, 7d, 30d
+        [19]    Number of channels used
+        [20]    Number of locations used
+        [21]    Largest transaction / total amount
+        [22]    In-degree
+        [23]    Out-degree
+
+        Windows are measured back from the newest transaction in the data.
         """
-        features = torch.zeros(num_nodes, NODE_FEATURE_DIM, dtype=torch.float32)
+        # One row per (account, transaction): each transfer appears for both sides.
+        events = pd.DataFrame(
+            {
+                "account": np.concatenate([source, target]),
+                "counterparty": np.concatenate([target, source]),
+                "amount": np.tile(df["amount"].to_numpy(np.float64), 2),
+                "age": np.tile((timestamps.max() - timestamps).dt.total_seconds(), 2),
+                "night": np.tile(timestamps.dt.hour < 6, 2),
+                "weekend": np.tile(timestamps.dt.day_of_week >= 5, 2),
+            }
+        )
+        for column in ("channel", "location_code"):
+            if column in df.columns:
+                events[column] = np.tile(df[column].astype("category").cat.codes, 2)
 
-        # Group by source and target for efficient computation
-        if "timestamp" in transactions_df.columns:
-            df = transactions_df.copy()
+        features = np.zeros((num_nodes, NODE_FEATURE_DIM), dtype=np.float64)
 
-            # Ensure numeric timestamp
-            if pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
-                max_ts = df["timestamp"].max()
-                df["ts_seconds"] = (max_ts - df["timestamp"]).dt.total_seconds()
-            else:
-                max_ts = df["timestamp"].max()
-                df["ts_seconds"] = max_ts - df["timestamp"]
-        else:
-            df = transactions_df.copy()
-            df["ts_seconds"] = 0
+        def put(column: int, values: pd.Series) -> None:
+            features[values.index.to_numpy(), column] = values.fillna(0).to_numpy()
 
-        # Compute features for each account
-        for account, idx in self._account_to_idx.items():
-            # Outgoing transactions
-            out_mask = df["source_account"] == account
-            out_df = df[out_mask]
+        for i, seconds in enumerate(TIME_WINDOWS.values()):
+            window = events[events["age"] <= seconds].groupby("account")
+            put(i, window.size())
+            put(3 + i, window["amount"].sum())
+            put(6 + i, window["amount"].mean())
+            put(9 + i, window["amount"].std())
+            put(16 + i, window["counterparty"].nunique())
 
-            # Incoming transactions
-            in_mask = df["target_account"] == account
-            in_df = df[in_mask]
+        by_account = events.groupby("account")
+        put(12, by_account["night"].mean())
+        put(13, by_account["weekend"].mean())
+        put(14, by_account["age"].max() / 86400)
+        if "channel" in events:
+            put(19, by_account["channel"].nunique())
+        if "location_code" in events:
+            put(20, by_account["location_code"].nunique())
+        total = by_account["amount"].sum()
+        put(21, by_account["amount"].max() / total.where(total > 0))
 
-            # All transactions involving this account
-            all_df = pd.concat([out_df, in_df])
+        amounts = df["amount"].to_numpy(np.float64)
+        received = np.bincount(target, weights=amounts, minlength=num_nodes)
+        sent = np.bincount(source, weights=amounts, minlength=num_nodes)
+        features[:, 15] = received - sent
+        features[:, 22] = np.bincount(target, minlength=num_nodes)
+        features[:, 23] = np.bincount(source, minlength=num_nodes)
 
-            if len(all_df) == 0:
-                continue
-
-            # Time-windowed features
-            for w_idx, (window_name, window_sec) in enumerate(
-                [("24h", 86400), ("7d", 604800), ("30d", 2592000)]
-            ):
-                w_mask = all_df["ts_seconds"] <= window_sec
-                w_df = all_df[w_mask]
-                if len(w_df) > 0:
-                    features[idx, w_idx] = len(w_df)                      # count
-                    features[idx, w_idx + 3] = w_df["amount"].sum()       # total amount
-                    features[idx, w_idx + 6] = w_df["amount"].mean()      # mean amount
-                    features[idx, w_idx + 9] = w_df["amount"].std() if len(w_df) > 1 else 0
-
-                    # Unique counterparties
-                    out_w = out_df[out_df["ts_seconds"] <= window_sec]
-                    in_w = in_df[in_df["ts_seconds"] <= window_sec]
-                    counterparties = set()
-                    if len(out_w) > 0:
-                        counterparties |= set(out_w["target_account"])
-                    if len(in_w) > 0:
-                        counterparties |= set(in_w["source_account"])
-                    features[idx, w_idx + 16] = len(counterparties)
-
-            # After-midnight ratio
-            if "hour" in all_df.columns or "timestamp" in all_df.columns:
-                try:
-                    if "hour" not in all_df.columns:
-                        hours = pd.to_datetime(all_df["timestamp"]).dt.hour
-                    else:
-                        hours = all_df["hour"]
-                    night_count = ((hours >= 0) & (hours < 6)).sum()
-                    features[idx, 12] = night_count / max(len(all_df), 1)
-                except (TypeError, AttributeError):
-                    pass
-
-            # Weekend ratio
-            try:
-                if "day_of_week" not in all_df.columns:
-                    days = pd.to_datetime(all_df["timestamp"]).dt.dayofweek
-                else:
-                    days = all_df["day_of_week"]
-                weekend = (days >= 5).sum()
-                features[idx, 13] = weekend / max(len(all_df), 1)
-            except (TypeError, AttributeError):
-                pass
-
-            # Account age
-            features[idx, 14] = all_df["ts_seconds"].max() / 86400 if len(all_df) > 0 else 0
-
-            # Balance proxy
-            total_out = out_df["amount"].sum() if len(out_df) > 0 else 0
-            total_in = in_df["amount"].sum() if len(in_df) > 0 else 0
-            features[idx, 15] = total_in - total_out
-
-            # Channel diversity
-            if "channel" in all_df.columns:
-                features[idx, 19] = all_df["channel"].nunique()
-
-            # Geographic spread
-            if "location_code" in all_df.columns:
-                features[idx, 20] = all_df["location_code"].nunique()
-
-            # Max single transaction ratio
-            total_amount = all_df["amount"].sum()
-            if total_amount > 0:
-                features[idx, 21] = all_df["amount"].max() / total_amount
-
-            # Degree features
-            features[idx, 22] = len(in_df)    # in-degree
-            features[idx, 23] = len(out_df)   # out-degree
-
-        # Normalize features
-        features = self._normalize_features(features)
-
-        return features
-
-    def _compute_edge_features(self, transactions_df: pd.DataFrame) -> torch.Tensor:
-        """Compute 4-dimensional edge feature vectors.
-
-        Features per edge:
-        [0] Normalized amount (log-scaled)
-        [1] Time delta from reference point (normalized)
-        [2] Frequency (number of transfers between same pair)
-        [3] Direction indicator (1.0 for this direction)
-        """
-        n_edges = len(transactions_df)
-        edge_attr = torch.zeros(n_edges, EDGE_FEATURE_DIM, dtype=torch.float32)
-
-        # Amount (log-normalized)
-        amounts = transactions_df["amount"].values.astype(np.float64)
-        log_amounts = np.log1p(amounts)
-        if log_amounts.max() > 0:
-            edge_attr[:, 0] = torch.tensor(log_amounts / log_amounts.max(), dtype=torch.float32)
-
-        # Time delta (normalized)
-        if "timestamp" in transactions_df.columns:
-            if pd.api.types.is_datetime64_any_dtype(transactions_df["timestamp"]):
-                ts = (
-                    transactions_df["timestamp"] - transactions_df["timestamp"].min()
-                ).dt.total_seconds().values
-            else:
-                ts = transactions_df["timestamp"].values.astype(np.float64)
-                ts = ts - ts.min()
-            if ts.max() > 0:
-                edge_attr[:, 1] = torch.tensor(ts / ts.max(), dtype=torch.float32)
-
-        # Frequency (transfers between same pair)
-        pair_counts = transactions_df.groupby(
-            ["source_account", "target_account"]
-        ).transform("count")["amount"].values
-        max_freq = pair_counts.max() if pair_counts.max() > 0 else 1
-        edge_attr[:, 2] = torch.tensor(pair_counts / max_freq, dtype=torch.float32)
-
-        # Direction indicator
-        edge_attr[:, 3] = 1.0
-
-        return edge_attr
+        std = features.std(axis=0, ddof=1) if num_nodes > 1 else np.ones(NODE_FEATURE_DIM)
+        std[std == 0] = 1.0
+        return torch.from_numpy(((features - features.mean(axis=0)) / std).astype(np.float32))
 
     @staticmethod
-    def _normalize_features(features: torch.Tensor) -> torch.Tensor:
-        """Normalize features to zero mean and unit variance."""
-        mean = features.mean(dim=0, keepdim=True)
-        std = features.std(dim=0, keepdim=True)
-        std[std == 0] = 1.0  # Avoid division by zero
-        return (features - mean) / std
+    def _edge_features(
+        df: pd.DataFrame, source: np.ndarray, target: np.ndarray, timestamps: pd.Series
+    ) -> torch.Tensor:
+        """Compute 4 features per edge, each scaled to [0, 1].
+
+        [0] Log amount
+        [1] Time since the first transaction
+        [2] Number of transfers between the same pair
+        [3] Direction indicator, always 1.0
+        """
+        pair_count = df.groupby([source, target])["amount"].transform("size")
+        columns = (
+            np.log1p(df["amount"].to_numpy(np.float64)),
+            (timestamps - timestamps.min()).dt.total_seconds().to_numpy(),
+            pair_count.to_numpy(np.float64),
+        )
+        features = np.ones((len(df), EDGE_FEATURE_DIM), dtype=np.float32)
+        for i, values in enumerate(columns):
+            features[:, i] = values / values.max() if values.max() > 0 else 0.0
+        return torch.from_numpy(features)
 
     @property
     def account_mapping(self) -> dict[str, int]:

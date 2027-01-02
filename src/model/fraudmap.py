@@ -15,7 +15,7 @@ Architecture follows the project report specification:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import SAGEConv, GATConv, BatchNorm
+from torch_geometric.nn import BatchNorm, GATConv, SAGEConv
 
 
 class FraudMapGNN(nn.Module):
@@ -34,6 +34,7 @@ class FraudMapGNN(nn.Module):
         sage_layers: Number of GraphSAGE layers (default: 3).
         gat_heads: Number of GAT attention heads (default: 8).
         dropout: Dropout rate (default: 0.3).
+        input_skip: Also feed the raw node features to the classification head.
     """
 
     def __init__(
@@ -43,10 +44,12 @@ class FraudMapGNN(nn.Module):
         sage_layers: int = 3,
         gat_heads: int = 8,
         dropout: float = 0.3,
+        input_skip: bool = True,
     ):
         super().__init__()
 
         self.dropout = dropout
+        self.input_skip = input_skip
 
         # ===== Stage 1: GraphSAGE Block =====
         # 3 layers with max pooling aggregation
@@ -79,6 +82,8 @@ class FraudMapGNN(nn.Module):
         # ===== Stage 3: Classification Head =====
         # Concatenation of SAGE + GAT outputs
         combined_dim = hidden_channels + (gat_heads * gat_head_dim)
+        if input_skip:
+            combined_dim += in_channels
 
         self.classifier = nn.Sequential(
             nn.Linear(combined_dim, 256),
@@ -130,7 +135,7 @@ class FraudMapGNN(nn.Module):
         h_gat = F.dropout(h_gat, p=self.dropout, training=self.training)
 
         # --- Stage 3: Concatenate + Classify ---
-        h_combined = torch.cat([h_sage, h_gat], dim=1)
+        h_combined = torch.cat([h_sage, h_gat] + ([x] if self.input_skip else []), dim=1)
         out = self.classifier(h_combined)
         out = torch.sigmoid(out)
 
